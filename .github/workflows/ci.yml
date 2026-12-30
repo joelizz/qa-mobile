@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  API_LEVEL: 35
+  TARGET: google_apis # Comes with Chrome; the `default` and `atd` images do not.
+  PROFILE: pixel_7
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      APP_DIR: app
+      BASE_URL: http://10.0.2.2:5173
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: joelizz/qa-lab-app
+          path: app
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            app/package-lock.json
+      - run: npm ci
+      - run: npm ci
+        working-directory: app
+      - run: npm run typecheck
+
+      - name: Start the app
+        run: |
+          mkdir -p reports
+          nohup npm run app > reports/app.log 2>&1 &
+          curl --fail --silent --show-error --retry 60 --retry-delay 2 --retry-all-errors \
+            --output /dev/null http://localhost:5173/api/health
+
+      # Without KVM the emulator has no hardware acceleration and takes too long to boot.
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Restore the virtual device
+        id: avd
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.android/avd/*
+            ~/.android/adb*
+          key: avd-${{ env.API_LEVEL }}-${{ env.TARGET }}-${{ env.PROFILE }}-v1
+
+      # Boots once and saves a snapshot, so the next runs start from it.
+      - name: Create the virtual device
+        if: steps.avd.outputs.cache-hit != 'true'
+        timeout-minutes: 15
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ env.API_LEVEL }}
+          target: ${{ env.TARGET }}
+          arch: x86_64
+          profile: ${{ env.PROFILE }}
+          ram-size: 4096M
+          force-avd-creation: false
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: false
+          script: echo "Snapshot saved."
+
+      # The action waits for the boot to finish before it runs the script. Each script line
+      # runs in its own shell. The step limit is below the job limit so that a hang still
+      # leaves time to upload the reports.
+      - name: Run the tests on the emulator
+        timeout-minutes: 30
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ env.API_LEVEL }}
+          target: ${{ env.TARGET }}
+          arch: x86_64
+          profile: ${{ env.PROFILE }}
+          ram-size: 4096M
+          force-avd-creation: false
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: |
+            adb shell dumpsys package com.android.chrome | grep versionName
+            npm test
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: reports
+          path: reports/
+          if-no-files-found: ignore
